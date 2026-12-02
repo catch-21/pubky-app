@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import Image from 'next/image';
 import { CheckCircle, Circle, Loader2, RefreshCw } from 'lucide-react';
 import { Button, ButtonVariant } from '@/atoms/Button/Button';
@@ -11,6 +11,8 @@ import { PageHeader } from '@/atoms/PageHeader/PageHeader';
 import { PageSubtitle } from '@/atoms/PageSubtitle/PageSubtitle';
 import { Typography } from '@/atoms/Typography/Typography';
 import { useMobileAuth } from '@/hooks/useMobileAuth/useMobileAuth';
+import { usePasskeyAuth } from '@/hooks/usePasskeyAuth/usePasskeyAuth';
+import type { PasskeyAttemptResult } from '@/hooks/usePasskeyAuth/usePasskeyAuth.types';
 import { usePassportAuth } from '@/hooks/usePassportAuth/usePassportAuth';
 import type { PassportAttemptSettledEvent } from '@/hooks/usePassportAuth/usePassportAuth.types';
 import { usePassportEligibility } from '@/hooks/usePassportEligibility/usePassportEligibility';
@@ -22,6 +24,7 @@ import { ContentCard } from '@/molecules/Content/Content';
 import { IllustratedCard } from '@/molecules/IllustratedCard/IllustratedCard';
 import { Logo } from '@/molecules/Logo/Logo';
 import { PageTitle } from '@/molecules/Page/Page';
+import { toast, type ToastHandle } from '@/molecules/Toaster/toast';
 import { PassportMethodCard, PassportMethodSection } from '@/organisms/PassportMethodCard/PassportMethodCard';
 import { useSignInStore } from '@/stores/signIn/signIn.store';
 import type { SignInState } from '@/stores/signIn/signIn.types';
@@ -126,7 +129,71 @@ export const SignInContent = () => {
   const { startPassportAuth, isPending: isPassportPending } = usePassportAuth({
     onAttemptSettled: handlePassportAttemptSettled,
   });
+  // The hint toast outlives the render that created it, so its action reads the latest deep-link handler.
+  // Intentionally omit the dependency array: useMobileAuth returns a fresh onAuthorizeClick each render,
+  // so syncing after every commit keeps the ref current without mutating a ref during render.
+  const openRingRef = useRef(onAuthorizeClick);
+  useEffect(() => {
+    openRingRef.current = onAuthorizeClick;
+  });
+  const isMountedRef = useRef(true);
+  const passkeyHintAttemptRef = useRef(0);
+  const passkeyHintToastRef = useRef<ToastHandle | null>(null);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      passkeyHintAttemptRef.current += 1;
+      passkeyHintToastRef.current?.dismiss();
+      passkeyHintToastRef.current = null;
+    };
+  }, []);
+  const dismissPasskeyHint = () => {
+    passkeyHintToastRef.current?.dismiss();
+    passkeyHintToastRef.current = null;
+  };
+  const showPasskeyHint = () => {
+    dismissPasskeyHint();
+    passkeyHintToastRef.current = toast({
+      variant: 'info',
+      description: 'Passkey not working? Tap to open Pubky Ring',
+      action: { label: 'Open', altText: 'Open the Pubky Ring app', onClick: () => openRingRef.current() },
+    });
+  };
+  // Starting a passkey attempt also cancels the pending Ring request. Always regenerate it when the
+  // attempt did not sign in — even if the previous load was still flagged loading — so the deep link
+  // and QR keep working. When the passkey step itself failed, offer the deep link only after a fresh
+  // URL actually succeeded and this screen is still mounted; the tap on the toast is a fresh gesture,
+  // so the app opens without a redirect the user did not ask for.
+  const handlePasskeyAttemptSettled = (result: PasskeyAttemptResult) => {
+    const hintId = ++passkeyHintAttemptRef.current;
+    if (result !== 'failed' && result !== 'passkey-failed') return;
+    const regenerated = fetchUrl();
+    if (result === 'passkey-failed') {
+      void regenerated.then(
+        (ready) => {
+          if (!ready || !isMountedRef.current || passkeyHintAttemptRef.current !== hintId) return;
+          showPasskeyHint();
+        },
+        () => undefined,
+      );
+    }
+  };
+  const {
+    isSupported: isPasskeySupported,
+    startPasskeyAuth,
+    continuePasskeyAuth,
+    needsTap: passkeyNeedsTap,
+    isPending: isPasskeyPending,
+  } = usePasskeyAuth({ onAttemptSettled: handlePasskeyAttemptSettled });
+  const handleStartPasskeyAuth = () => {
+    passkeyHintAttemptRef.current += 1;
+    dismissPasskeyHint();
+    startPasskeyAuth();
+  };
+  const isPasskeyWaiting = isPasskeyPending && !passkeyNeedsTap;
   const isRingLocked = isPassportPending;
+  const isCompetingMethodLocked = isPassportPending || isPasskeyPending;
   const mobileAuthorizeContent =
     isLoading || isOpeningRing ? (
       <>
@@ -166,17 +233,17 @@ export const SignInContent = () => {
       onCopy={copyAuthUrl}
       onReload={fetchUrl}
       reloadAriaLabel={'Reload sign-in QR code'}
-      disabled={isRingLocked}
+      disabled={isCompetingMethodLocked}
     />
   );
 
-  const mobileRingButton = (
+  const deepLinkRingButton = (
     <Button
       className="w-full border-0 leading-5"
       variant={ButtonVariant.SECONDARY}
       size="lg"
       onClick={onAuthorizeClick}
-      disabled={isLoading || isOpeningRing || isRingLocked || (!url && !isExpired)}
+      disabled={isLoading || isOpeningRing || isCompetingMethodLocked || (!url && !isExpired)}
       aria-busy={isLoading || isOpeningRing}
       data-testid="button"
     >
@@ -184,13 +251,45 @@ export const SignInContent = () => {
     </Button>
   );
 
+  // Pubky Ring as the OS passkey provider (pubky-ring docs/passkey-provider/PLAN.md). The browser
+  // binds the request to this site, so Ring can show a verified requester instead of a self-asserted one.
+  // Every tap tries the passkey first; a failure offers the deep link through a hint toast.
+  const passkeyRingButton = (
+    <Button
+      className="w-full border-0 leading-5"
+      variant={ButtonVariant.SECONDARY}
+      size="lg"
+      onClick={passkeyNeedsTap ? continuePasskeyAuth : handleStartPasskeyAuth}
+      disabled={isPasskeyWaiting || isOpeningRing || isRingLocked}
+      aria-busy={isPasskeyWaiting || isOpeningRing}
+      data-testid="passkey-ring-button"
+    >
+      {isPasskeyWaiting || isOpeningRing ? (
+        <>
+          <Loader2 className="size-5 animate-spin" />
+          <Typography as="span" overrideDefaults aria-live="polite">
+            {isOpeningRing ? 'Opening Pubky Ring...' : 'Waiting for Pubky Ring...'}
+          </Typography>
+        </>
+      ) : (
+        <>
+          <PubkyIcon className="size-5 text-foreground [&_path]:fill-current" aria-hidden="true" />
+          {passkeyNeedsTap ? 'Tap to open passkeys' : 'Continue with Pubky Ring'}
+        </>
+      )}
+    </Button>
+  );
+
+  // Without passkey support the button opens the deep link directly, inside the tap.
+  const mobileRingButton = isPasskeySupported ? passkeyRingButton : deepLinkRingButton;
+
   const mobileBitkitButton = (
     <Button
       className="w-full border-0 leading-5"
       variant={ButtonVariant.SECONDARY}
       size="lg"
       onClick={onAuthorizeBitkitClick}
-      disabled={isLoading || isOpeningBitkit || isRingLocked || (!url && !isExpired)}
+      disabled={isLoading || isOpeningBitkit || isCompetingMethodLocked || (!url && !isExpired)}
       aria-busy={isLoading || isOpeningBitkit}
     >
       {isLoading || isOpeningBitkit ? (
@@ -200,7 +299,7 @@ export const SignInContent = () => {
             {isOpeningBitkit ? 'Opening Bitkit...' : 'Generating...'}
           </Typography>
         </>
-      ) : isExpired ? (
+      ) : isExpired && !isPasskeyPending ? (
         <>
           <RefreshCw className="size-5" />
           {'Click to reload'}
@@ -248,7 +347,11 @@ export const SignInContent = () => {
               </Container>
               {qrButton}
             </IllustratedCard>
-            <PassportMethodCard onContinue={startPassportAuth} isPending={isPassportPending} />
+            <PassportMethodCard
+              onContinue={startPassportAuth}
+              isPending={isPassportPending}
+              disabled={isPasskeyPending}
+            />
           </Container>
         ) : (
           <BalancedQrCard
@@ -281,7 +384,11 @@ export const SignInContent = () => {
               {mobileRingButton}
               {mobileBitkitButton}
             </Container>
-            <PassportMethodSection onContinue={startPassportAuth} isPending={isPassportPending} />
+            <PassportMethodSection
+              onContinue={startPassportAuth}
+              isPending={isPassportPending}
+              disabled={isPasskeyPending}
+            />
           </Container>
         ) : (
           <ContentCard layout="column">
